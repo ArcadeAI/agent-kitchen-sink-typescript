@@ -1,8 +1,4 @@
-import {
-  executeOrAuthorizeZodTool,
-  toZod,
-  type ZodTool,
-} from "@arcadeai/arcadejs/lib/index";
+import { executeOrAuthorizeZodTool, toZod } from "@arcadeai/arcadejs/lib/index";
 import type { ToolDefinition } from "@arcadeai/arcadejs/resources/tools/tools";
 import type { AuthorizationResponse } from "@arcadeai/arcadejs/resources.mjs";
 import { tool } from "@openai/agents";
@@ -14,6 +10,11 @@ export type AuthEvent = {
   url?: string;
   scopes: string[];
 };
+
+type JsonObjectSchemaStrict = Extract<
+  Parameters<typeof tool>[0]["parameters"],
+  { additionalProperties: false }
+>;
 
 type GetToolsProps = {
   toolkits?: string[];
@@ -68,37 +69,26 @@ export async function getTools({
 }
 
 // TODO: Figure out a more elegant way to do this for multiple profiders
-export async function getToolsOpenAI({
-  toolkits = [],
-  tools = [],
-  limit = 30,
-  userId,
-}: GetToolsProps): Promise<ReturnType<typeof tool>[]> {
-  if (!userId) {
-    throw new Error("userId is required");
-  }
-  const arcadeTools = await getTools({ toolkits, tools, limit });
-  const toolWithApproval = (zodTool: ZodTool) => {
-    // If the tool is in the list of tools that need approval, we need to
-    // indicate that the tool needs approval. This will trigger an interrupt,
-    // and we can approve or reject the tool call from the chatbot loop.
-    return tool({
-      ...zodTool,
-      //needsApproval: true,
-      needsApproval: async (_ctx: any, _input: any) =>
-        TOOLS_WITH_APPROVAL.includes(zodTool.name),
-    });
-  };
+export async function getToolsOpenAI(
+  props: GetToolsProps
+): Promise<ReturnType<typeof tool>[]> {
+  const formattedTools = await getToolsOpenAIFormatted(props);
 
-  const zodTools = toZod({
-    tools: arcadeTools,
-    client: arcadeClient,
-    userId,
-    executeFactory: executeOrAuthorizeZodTool,
-  });
-
-  // Always use toolWithApproval - it checks TOOLS_WITH_APPROVAL internally
-  return zodTools.map(toolWithApproval);
+  // Use the schemas from Arcade instead of the SDK's Zod ones: Zod schemas
+  // leave out the fields of nested objects, and OpenAI rejects those in strict
+  // mode. The executor still validates the input.
+  return formattedTools.map(({ definition, execute, needsApproval }) =>
+    tool({
+      name: definition.function.name,
+      description: definition.function.description,
+      parameters: definition.function.parameters as JsonObjectSchemaStrict,
+      strict: true,
+      execute: async (args) => await execute(args as Record<string, unknown>),
+      // If the tool needs approval, this will trigger an interrupt, and we can
+      // approve or reject the tool call from the chatbot loop.
+      needsApproval,
+    })
+  );
 }
 
 /**
@@ -155,58 +145,47 @@ export async function getToolsOpenAIFormatted({
   // First, get all the original tool definitions
   const arcadeTools = await getTools({ toolkits, tools, limit });
 
-  // Get OpenAI-formatted tool definitions from Arcade
-  const formattedTools: OpenAIFormattedTool[] = [];
-
-  // Process each tool: get formatted definition and create executor
-  for (const originalTool of arcadeTools) {
-    try {
-      // Get OpenAI-formatted definition
-      const formatted = (await arcadeClient.tools.formatted.get(
-        originalTool.qualified_name,
-        {
-          format: "openai",
-        }
-      )) as
-        | {
-            type: "function";
-            function: {
-              name: string;
-              description: string;
-              parameters: Record<string, unknown>;
-            };
+  // Get the formatted definition and create the executor for each tool
+  const formattedTools = await Promise.all(
+    arcadeTools.map(async (originalTool) => {
+      try {
+        // Get OpenAI-formatted definition
+        const formatted = (await arcadeClient.tools.formatted.get(
+          originalTool.qualified_name,
+          {
+            format: "openai",
           }
-        | null
-        | undefined;
+        )) as OpenAIFormattedTool["definition"] | null | undefined;
 
-      if (formatted?.type === "function" && formatted.function) {
         // Create Zod tool for execution
-        const zodTools = toZod({
+        const [zodTool] = toZod({
           tools: [originalTool],
           client: arcadeClient,
           userId,
           executeFactory: executeOrAuthorizeZodTool,
         });
 
-        const zodTool = zodTools[0];
-        if (zodTool) {
-          const needsApproval = TOOLS_WITH_APPROVAL.includes(zodTool.name);
-
-          formattedTools.push({
-            definition: formatted as OpenAIFormattedTool["definition"],
-            execute: async (args: Record<string, unknown>) =>
-              await zodTool.execute(args),
-            needsApproval,
-            qualifiedName: originalTool.qualified_name,
-          });
+        if (
+          !(formatted?.type === "function" && formatted.function && zodTool)
+        ) {
+          return null;
         }
-      }
-    } catch (_error) {
-      // Skip tools that fail to format (shouldn't happen, but be defensive)
-    }
-  }
 
-  return formattedTools;
+        return {
+          definition: formatted,
+          execute: async (args: Record<string, unknown>) =>
+            await zodTool.execute(args),
+          needsApproval: TOOLS_WITH_APPROVAL.includes(zodTool.name),
+          qualifiedName: originalTool.qualified_name,
+        };
+      } catch (_error) {
+        // Skip tools that fail to format (shouldn't happen, but be defensive)
+        return null;
+      }
+    })
+  );
+
+  return formattedTools.filter((t) => t !== null);
 }
 
 export async function authorizeTools(
