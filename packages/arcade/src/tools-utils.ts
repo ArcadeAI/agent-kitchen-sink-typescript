@@ -23,18 +23,12 @@ type GetToolsProps = {
   userId?: string;
 };
 
-// In general, retrieval tools are safe to run without approval.
-// However, some tools are sensitive and should be approved by a human.
-// This is a list of tools that should be approved by a human because they
-// may result in a "side effect" like sending an email or message to the wro
-const TOOLS_WITH_APPROVAL = [
-  "Gmail_SendEmail",
-  "Gmail_SendDraftEmail",
-  "Gmail_TrashEmail",
-  "Slack_SendDmToUser",
-  "Slack_SendMessageToChannel",
-  "Slack_SendMessage",
-];
+// Retrieval tools are safe to run without approval. Any other tool may have a
+// side effect, like sending a message to the wrong person, so a human has to
+// approve it. Tools that don't say whether they are read-only need approval too.
+function requiresApproval(toolDefinition: ToolDefinition): boolean {
+  return toolDefinition.metadata?.behavior?.read_only !== true;
+}
 
 export async function getTools({
   toolkits = [],
@@ -175,7 +169,7 @@ export async function getToolsOpenAIFormatted({
           definition: formatted,
           execute: async (args: Record<string, unknown>) =>
             await zodTool.execute(args),
-          needsApproval: TOOLS_WITH_APPROVAL.includes(zodTool.name),
+          needsApproval: requiresApproval(originalTool),
           qualifiedName: originalTool.qualified_name,
         };
       } catch (_error) {

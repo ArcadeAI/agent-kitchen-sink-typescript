@@ -71,3 +71,22 @@ test("getToolsOpenAI keeps nested object schemas and approvals", async () => {
     user_id: "user-1",
   });
 });
+
+test.each([
+  ["read-only tools", { behavior: { read_only: true } }, false],
+  ["tools that write", { behavior: { read_only: false } }, true],
+  ["tools without a read-only flag", { behavior: {} }, true],
+  ["tools without metadata", undefined, true],
+])("approval for %s", async (_name, metadata, expected) => {
+  const definition = await arcadeClient.tools.get("Gmail.SendEmail");
+  spyOn(arcadeClient.tools, "get").mockResolvedValue({
+    ...definition,
+    metadata,
+  });
+
+  const [tool] = await getToolsOpenAI({
+    tools: ["Gmail.SendEmail"],
+    userId: "user-1",
+  });
+  expect(await tool?.needsApproval(new RunContext(), {})).toBe(expected);
+});
