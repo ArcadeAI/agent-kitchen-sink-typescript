@@ -21,7 +21,18 @@ type PendingToolCall = {
   id: string;
   toolName: string;
   arguments: Record<string, unknown>;
-  tool: OpenAIFormattedTool;
+};
+
+type ChatMessage = OpenAI.Chat.Completions.ChatCompletionMessageParam;
+type ToolMessage = OpenAI.Chat.Completions.ChatCompletionToolMessageParam;
+
+/**
+ * A conversation paused until the user answers every pending tool call. The
+ * messages end with the assistant's tool calls and the results so far.
+ */
+type PausedConversation = {
+  messages: ChatMessage[];
+  pendingToolCalls: PendingToolCall[];
 };
 
 /**
@@ -127,18 +138,21 @@ export class OpenRouterAgent extends BaseAgent {
   private prepareMessages(
     messages: Message[]
   ): OpenAI.Chat.Completions.ChatCompletionMessageParam[] {
-    return messages.map((msg) => {
-      if (msg.role === "user") {
+    // Tool events from earlier turns arrive as messages without any content
+    return messages
+      .filter((msg) => msg.content)
+      .map((msg) => {
+        if (msg.role === "user") {
+          return { role: "user", content: msg.content };
+        }
+        if (msg.role === "assistant") {
+          return { role: "assistant", content: msg.content };
+        }
+        if (msg.role === "system") {
+          return { role: "system", content: msg.content };
+        }
         return { role: "user", content: msg.content };
-      }
-      if (msg.role === "assistant") {
-        return { role: "assistant", content: msg.content };
-      }
-      if (msg.role === "system") {
-        return { role: "system", content: msg.content };
-      }
-      return { role: "user", content: msg.content };
-    });
+      });
   }
 
   /**
@@ -169,82 +183,15 @@ export class OpenRouterAgent extends BaseAgent {
     const state = this.prepareSessionState(sessionState);
 
     try {
-      // Check if we're resuming from pending tool calls
-      const pendingToolCalls = this.getPendingToolCalls(state);
-      const hasPendingCalls = pendingToolCalls.length > 0;
-
-      // If we have approvals and pending calls, process them
-      if (hasPendingCalls && approvals && approvals.length > 0) {
-        const approvedCalls: PendingToolCall[] = [];
-        const rejectedCalls: string[] = [];
-
-        for (const pending of pendingToolCalls) {
-          const approval = approvals.find((a) => a.approvalId === pending.id);
-          if (approval?.approved) {
-            approvedCalls.push(pending);
-          } else if (approval?.approved === false) {
-            rejectedCalls.push(pending.id);
-          }
-        }
-
-        // Clear pending calls from state
-        state.stepData.pendingToolCalls = undefined;
-
-        // Execute approved calls
-        const toolResults: OpenAI.Chat.Completions.ChatCompletionToolMessageParam[] =
-          [];
-        for (const call of approvedCalls) {
-          await this.emitToolCallStarted(onEvent, {
-            toolName: call.toolName,
-            callId: call.id,
-            arguments: call.arguments,
-            state,
-          });
-
-          try {
-            const result = await call.tool.execute(call.arguments);
-            await this.emitToolCallCompleted(onEvent, {
-              toolName: call.toolName,
-              result,
-              callId: call.id,
-              state,
-            });
-
-            toolResults.push({
-              role: "tool",
-              tool_call_id: call.id,
-              content:
-                typeof result === "string" ? result : JSON.stringify(result),
-            });
-          } catch (error) {
-            const errorMsg =
-              error instanceof Error ? error.message : "Unknown error";
-            await this.emitToolCallCompleted(onEvent, {
-              toolName: call.toolName,
-              result: { error: errorMsg },
-              callId: call.id,
-              state,
-            });
-
-            toolResults.push({
-              role: "tool",
-              tool_call_id: call.id,
-              content: JSON.stringify({ error: errorMsg }),
-            });
-          }
-        }
-
-        // Add tool results to messages and continue
-        const updatedMessages = [
-          ...this.prepareMessages(messages),
-          ...toolResults,
-        ];
-
-        return await this.continueConversation(updatedMessages, state, {
+      if (approvals && approvals.length > 0) {
+        return await this.resumeConversation(approvals, state, {
           persistState,
           onEvent,
         });
       }
+
+      // A new message replaces a conversation that was waiting for approval
+      state.stepData.pausedConversation = undefined;
 
       // Normal flow: prepare messages with system instruction
       const openaiMessages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] =
@@ -299,144 +246,36 @@ export class OpenRouterAgent extends BaseAgent {
     // Check for tool calls
     if (assistantMessage.tool_calls && assistantMessage.tool_calls.length > 0) {
       const pendingToolCalls: PendingToolCall[] = [];
-      const toolResults: OpenAI.Chat.Completions.ChatCompletionToolMessageParam[] =
-        [];
+      const updatedMessages: ChatMessage[] = [
+        ...messages,
+        {
+          role: "assistant",
+          content: assistantMessage.content || null,
+          tool_calls: assistantMessage.tool_calls,
+        },
+      ];
 
       for (const toolCall of assistantMessage.tool_calls) {
-        // Extract function name and arguments from tool call
-        let functionName: string | null = null;
-        let functionArgs = "{}";
+        const call = this.parseToolCall(toolCall);
 
-        if ("function" in toolCall) {
-          functionName = toolCall.function.name;
-          functionArgs =
-            typeof toolCall.function.arguments === "string"
-              ? toolCall.function.arguments
-              : JSON.stringify(toolCall.function.arguments || {});
-        }
-
-        if (!functionName) {
-          continue;
-        }
-
-        const tool = this.findTool(functionName);
-        if (!tool) {
-          // Tool not found - return error
-          toolResults.push({
-            role: "tool",
-            tool_call_id: toolCall.id,
-            content: JSON.stringify({
-              error: `Tool ${functionName} not found`,
-            }),
-          });
-          continue;
-        }
-
-        let parsedArgs: Record<string, unknown>;
-        try {
-          parsedArgs = JSON.parse(functionArgs);
-        } catch {
-          parsedArgs = {};
-        }
-
-        // Check if tool needs approval
-        if (tool.needsApproval) {
-          pendingToolCalls.push({
-            id: toolCall.id,
-            toolName: functionName,
-            arguments: parsedArgs,
-            tool,
-          });
+        if (this.findTool(call.toolName)?.needsApproval) {
+          pendingToolCalls.push(call);
         } else {
-          // Execute immediately
-          await this.emitToolCallStarted(onEvent, {
-            toolName: functionName,
-            callId: toolCall.id,
-            arguments: parsedArgs,
-            state,
-          });
-
-          try {
-            const result = await tool.execute(parsedArgs);
-            await this.emitToolCallCompleted(onEvent, {
-              toolName: functionName,
-              result,
-              callId: toolCall.id,
-              state,
-            });
-
-            toolResults.push({
-              role: "tool",
-              tool_call_id: toolCall.id,
-              content:
-                typeof result === "string" ? result : JSON.stringify(result),
-            });
-          } catch (error) {
-            const errorMsg =
-              error instanceof Error ? error.message : "Unknown error";
-            await this.emitToolCallCompleted(onEvent, {
-              toolName: functionName,
-              result: { error: errorMsg },
-              callId: toolCall.id,
-              state,
-            });
-
-            toolResults.push({
-              role: "tool",
-              tool_call_id: toolCall.id,
-              content: JSON.stringify({ error: errorMsg }),
-            });
-          }
+          updatedMessages.push(
+            await this.executeToolCall(call, state, onEvent)
+          );
         }
       }
 
-      // If there are pending approvals, save state and return
       if (pendingToolCalls.length > 0) {
-        state.stepData.pendingToolCalls = pendingToolCalls.map((call) => ({
-          id: call.id,
-          toolName: call.toolName,
-          arguments: call.arguments,
-          qualifiedName: call.tool.qualifiedName,
-        }));
-
-        state.status = "waiting_input";
-
-        await this.persistStateIfNeeded(persistState, state);
-
-        // Emit waiting input event with approval requests
-        await this.emitWaitingInput(onEvent, {
-          data: {
-            approvals: pendingToolCalls.map((call) => ({
-              callId: call.id,
-              toolName: call.toolName,
-              arguments: call.arguments,
-              qualifiedName: call.tool.qualifiedName,
-            })),
-          },
+        return await this.pauseConversation(
+          { messages: updatedMessages, pendingToolCalls },
           state,
-          step: "waiting_input",
-        });
-
-        return {
-          content: "Waiting for tool approval",
-          metadata: {},
-          sessionState: state,
-          status: "waiting_input",
-        };
+          { persistState, onEvent }
+        );
       }
 
       // All tools executed, continue conversation with results
-      const updatedMessages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] =
-        [
-          ...messages,
-          {
-            role: "assistant",
-            content: assistantMessage.content || null,
-            tool_calls: assistantMessage.tool_calls,
-          },
-          ...toolResults,
-        ];
-
       return await this.continueConversation(updatedMessages, state, {
         persistState,
         onEvent,
@@ -471,43 +310,155 @@ export class OpenRouterAgent extends BaseAgent {
     };
   }
 
-  /**
-   * Get pending tool calls from session state
-   */
-  private getPendingToolCalls(state: SessionState): PendingToolCall[] {
-    const pending = state.stepData.pendingToolCalls;
-    if (!Array.isArray(pending)) {
-      return [];
+  private parseToolCall(
+    toolCall: OpenAI.Chat.Completions.ChatCompletionMessageToolCall
+  ): PendingToolCall {
+    if (toolCall.type !== "function") {
+      return { id: toolCall.id, toolName: toolCall.type, arguments: {} };
     }
 
-    return pending
-      .map((call: unknown) => {
-        if (
-          typeof call === "object" &&
-          call !== null &&
-          "id" in call &&
-          "toolName" in call &&
-          "qualifiedName" in call &&
-          "arguments" in call
-        ) {
-          const callObj = call as {
-            id: string;
-            toolName: string;
-            qualifiedName: string;
-            arguments: Record<string, unknown>;
-          };
-          const tool = this.findTool(callObj.qualifiedName);
-          if (tool) {
-            return {
-              id: callObj.id,
-              toolName: callObj.toolName,
-              arguments: callObj.arguments || {},
-              tool,
-            };
-          }
-        }
-        return null;
-      })
-      .filter((call): call is PendingToolCall => call !== null);
+    let parsedArgs: Record<string, unknown> = {};
+    try {
+      parsedArgs = JSON.parse(toolCall.function.arguments);
+    } catch {
+      // Let the tool report the missing arguments to the model
+    }
+    return {
+      id: toolCall.id,
+      toolName: toolCall.function.name,
+      arguments: parsedArgs,
+    };
+  }
+
+  /**
+   * Execute a tool call and return its result, or its error, for the model
+   */
+  private async executeToolCall(
+    call: PendingToolCall,
+    state: SessionState,
+    onEvent?: AgentEventCallback
+  ): Promise<ToolMessage> {
+    await this.emitToolCallStarted(onEvent, {
+      toolName: call.toolName,
+      callId: call.id,
+      arguments: call.arguments,
+      state,
+    });
+
+    let result: unknown;
+    try {
+      const tool = this.findTool(call.toolName);
+      if (!tool) {
+        throw new Error(`Tool ${call.toolName} not found`);
+      }
+      result = await tool.execute(call.arguments);
+    } catch (error) {
+      result = {
+        error: error instanceof Error ? error.message : "Unknown error",
+      };
+    }
+
+    await this.emitToolCallCompleted(onEvent, {
+      toolName: call.toolName,
+      result,
+      callId: call.id,
+      state,
+    });
+
+    return {
+      role: "tool",
+      tool_call_id: call.id,
+      content: typeof result === "string" ? result : JSON.stringify(result),
+    };
+  }
+
+  /**
+   * Save the conversation and ask the user to approve the pending tool calls
+   */
+  private async pauseConversation(
+    paused: PausedConversation,
+    state: SessionState,
+    options: Pick<AgentRunOptions, "persistState" | "onEvent">
+  ): Promise<AgentResponseWithState> {
+    state.stepData.pausedConversation = paused;
+    state.status = "waiting_input";
+    await this.persistStateIfNeeded(options.persistState, state);
+
+    // Same format as the approval items from the OpenAI Agents SDK
+    await this.emitWaitingInput(options.onEvent, {
+      data: {
+        approvals: paused.pendingToolCalls.map((call) => ({
+          type: "tool_approval_item",
+          rawItem: {
+            type: "function_call",
+            id: call.id,
+            callId: call.id,
+            name: call.toolName,
+            arguments: JSON.stringify(call.arguments),
+          },
+        })),
+      },
+      state,
+      step: "waiting_input",
+    });
+
+    return {
+      content: "Waiting for tool approval",
+      metadata: {},
+      sessionState: state,
+      status: "waiting_input",
+    };
+  }
+
+  /**
+   * Apply the user's approvals. The model only gets the results once every
+   * pending call has an answer, because it needs a result for each call.
+   */
+  private async resumeConversation(
+    approvals: NonNullable<AgentRunOptions["approvals"]>,
+    state: SessionState,
+    options: Pick<AgentRunOptions, "persistState" | "onEvent">
+  ): Promise<AgentResponseWithState> {
+    const paused = state.stepData.pausedConversation as
+      | PausedConversation
+      | undefined;
+    const decisions = new Map(
+      approvals.map(({ approvalId, approved }) => [approvalId, approved])
+    );
+    const answered =
+      paused?.pendingToolCalls.filter((call) => decisions.has(call.id)) ?? [];
+    if (!paused || answered.length === 0) {
+      throw new Error("This approval is no longer pending");
+    }
+
+    // Save the remaining calls before executing anything, so that answering
+    // the same approval again can't repeat its side effects
+    const remaining: PausedConversation = {
+      messages: [...paused.messages],
+      pendingToolCalls: paused.pendingToolCalls.filter(
+        (call) => !decisions.has(call.id)
+      ),
+    };
+    state.stepData.pausedConversation = remaining;
+    await this.persistStateIfNeeded(options.persistState, state);
+
+    for (const call of answered) {
+      remaining.messages.push(
+        decisions.get(call.id)
+          ? await this.executeToolCall(call, state, options.onEvent)
+          : {
+              role: "tool",
+              tool_call_id: call.id,
+              content: "The user rejected this tool call.",
+            }
+      );
+    }
+
+    if (remaining.pendingToolCalls.length > 0) {
+      return await this.pauseConversation(remaining, state, options);
+    }
+
+    state.stepData.pausedConversation = undefined;
+    return await this.continueConversation(remaining.messages, state, options);
   }
 }
