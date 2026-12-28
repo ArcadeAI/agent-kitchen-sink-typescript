@@ -15,7 +15,8 @@ describe("Agent", () => {
 
   it("should throw error if OPENAI_API_KEY is not set", () => {
     const originalKey = process.env.OPENAI_API_KEY;
-    process.env.OPENAI_API_KEY = undefined;
+    // Assigning undefined would store the string "undefined"
+    Reflect.deleteProperty(process.env, "OPENAI_API_KEY");
 
     expect(() => {
       new OpenAISDKAgent();
