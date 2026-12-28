@@ -2,7 +2,7 @@ import {
   executeOrAuthorizeZodTool,
   toZod,
   type ZodTool,
-} from "@arcadeai/arcadejs/lib";
+} from "@arcadeai/arcadejs/lib/index";
 import type { ToolDefinition } from "@arcadeai/arcadejs/resources/tools/tools";
 import type { AuthorizationResponse } from "@arcadeai/arcadejs/resources.mjs";
 import { tool } from "@openai/agents";

@@ -18,12 +18,12 @@
     "tsdown": "catalog:"
   },
   "peerDependencies": {
-    "typescript": "^5"
+    "typescript": "^5.9.3"
   },
   "dependencies": {
     "@gmail-agents/arcade": "workspace:*",
     "@openai/agents": "catalog:",
     "dotenv": "catalog:",
-    "zod": "3"
+    "zod": "catalog:"
   }
 }
