@@ -770,13 +770,32 @@ export function Chatbot({
     if (!(item.data && sessionId)) {
       return null;
     }
-    const approvalData = item.data as { approvals?: ToolApproval[] };
-    if (!approvalData.approvals || approvalData.approvals.length === 0) {
+    // Each request lists every approval that is still pending, so only the
+    // latest one matters
+    const latestRequest = items.findLast(
+      (i) => i.type === "waiting_user_input"
+    );
+    if (item.id !== latestRequest?.id) {
+      return null;
+    }
+    const answeredIds = new Set(
+      items
+        .filter((i) =>
+          ["tool_approval_granted", "tool_approval_rejected"].includes(i.type)
+        )
+        .map((i) => i.data?.approvalId)
+    );
+    const approvals = (
+      (item.data as { approvals?: ToolApproval[] }).approvals ?? []
+    ).filter(
+      ({ rawItem }) => rawItem && !answeredIds.has(rawItem.callId || rawItem.id)
+    );
+    if (approvals.length === 0) {
       return null;
     }
     return (
       <OpenAIApprovals
-        approvals={approvalData.approvals}
+        approvals={approvals}
         key={item.id}
         onApprovalResponse={async () => {
           // Reload the session to get updated state after approval/rejection

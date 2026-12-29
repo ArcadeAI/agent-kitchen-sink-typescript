@@ -204,9 +204,7 @@ export function OpenAIApprovals({
                         <div className="flex gap-2">
                           <Button
                             className="flex-1 bg-green-600 hover:bg-green-700 dark:bg-green-700 dark:hover:bg-green-800"
-                            disabled={processingApprovals.has(
-                              approval.rawItem.callId || approval.rawItem.id
-                            )}
+                            disabled={processingApprovals.size > 0}
                             onClick={() => handleApproval(approval, true)}
                             size="sm"
                           >
@@ -219,9 +217,7 @@ export function OpenAIApprovals({
                           </Button>
                           <Button
                             className="flex-1"
-                            disabled={processingApprovals.has(
-                              approval.rawItem.callId || approval.rawItem.id
-                            )}
+                            disabled={processingApprovals.size > 0}
                             onClick={() => handleApproval(approval, false)}
                             size="sm"
                             variant="destructive"

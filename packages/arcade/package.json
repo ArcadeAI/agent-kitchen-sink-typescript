@@ -18,11 +18,12 @@
     "tsdown": "catalog:"
   },
   "peerDependencies": {
-    "typescript": "^5"
+    "typescript": "^5.9.3"
   },
   "dependencies": {
-    "@arcadeai/arcadejs": "^1.11.1",
-    "@modelcontextprotocol/sdk": "^1.20.2",
-    "@openai/agents": "catalog:"
+    "@arcadeai/arcadejs": "^2.4.2",
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "@openai/agents": "catalog:",
+    "zod": "catalog:"
   }
 }

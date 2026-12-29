@@ -480,7 +480,10 @@ export const agentsRoute = new Elysia()
         const sessionState: SessionState = {
           currentStep: agentSession.currentStep,
           stepData: (agentSession.stateData as Record<string, unknown>) || {},
-          status: agentSession.status as SessionState["status"],
+          // Answering an approval reactivates the session (see above)
+          status: approvalsToPass
+            ? "active"
+            : (agentSession.status as SessionState["status"]),
         };
 
         // Convert database items (only message types) to agent format

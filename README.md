@@ -37,6 +37,15 @@ This project uses PostgreSQL with Prisma.
 bun run db:push
 ```
 
+## Arcade Setup
+
+Set these in `apps/server/.env`:
+
+- `ARCADE_API_KEY`: the key needs both **Call and authorize tools** and **Configure the project**. With only the first, connecting an account fails with a 403.
+- `BETTER_AUTH_URL`: the public URL of the server, such as `http://localhost:3000`. The verifier only accepts confirmations sent from this origin.
+
+In your Arcade project, set the custom verifier URL to `<BETTER_AUTH_URL>/api/arcade/verify`.
+
 Then, run the development server:
 
 ```bash
