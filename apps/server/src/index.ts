@@ -16,7 +16,7 @@ app.listen(SERVER_PORT, () => {
   // biome-ignore lint/suspicious/noConsole: Server startup logging is intentional
   console.log("  POST /api/agents/chat");
   // biome-ignore lint/suspicious/noConsole: Server startup logging is intentional
-  console.log("  GET /api/arcade/verify");
+  console.log("  GET, POST /api/arcade/verify");
   // biome-ignore lint/suspicious/noConsole: Server startup logging is intentional
   console.log("  ALL /api/auth/*");
 });
